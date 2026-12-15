@@ -11,6 +11,8 @@ import java.util.UUID
 import io.micrometer.core.instrument.Clock
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.Timer
+import io.micrometer.core.instrument.binder.MeterBinder
+import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import io.micrometer.core.instrument.distribution.TimeWindowMax
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -52,6 +54,9 @@ class PaymentExternalSystemAdapterImpl(
             .version(HttpClient.Version.HTTP_2)
             .executor(httpExecutor)
             .build()
+
+        internal fun httpExecutorMetrics(): MeterBinder =
+            ExecutorServiceMetrics(httpExecutor, "payment-http", emptyList())
 
         public const val MAX_METRIC_ROTATION_MILLIS = 4_000L
         public const val MAX_METRIC_BUFFER_LENGTH = 4

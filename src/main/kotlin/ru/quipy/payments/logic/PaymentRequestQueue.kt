@@ -3,6 +3,7 @@ package ru.quipy.payments.logic
 import io.micrometer.core.instrument.Clock
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Timer
 import io.micrometer.core.instrument.distribution.TimeWindowMax
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.SlidingAverage
@@ -14,6 +15,7 @@ import ru.quipy.payments.logic.PaymentExternalSystemAdapterImpl.Companion.PROVID
 import java.time.Duration
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.BooleanSupplier
 import kotlin.comparisons.maxOf
 import kotlin.math.ceil
 import kotlin.math.max
@@ -102,6 +104,17 @@ class PaymentRequestQueue(
     private val queueSizeMaxMetric = Gauge.builder("payment_request_queue_size_max",) { queueSizeMax.poll() }
         .tags("account", name)
         .register(meterRegistry)
+
+    private val queueOverflow = meterRegistry.counter("payment.request.queue.overflow", "account", name)
+    private val workerSlotWait = dispatchWaitTimer(name, "worker_slot")
+    private val rateLimitWait = dispatchWaitTimer(name, "rate_limit")
+
+    private fun dispatchWaitTimer(account: String, phase: String): Timer =
+        Timer.builder("payment.dispatch.wait")
+            .tags("account", account, "phase", phase)
+            .distributionStatisticExpiry(Duration.ofMillis(MAX_METRIC_ROTATION_MILLIS))
+            .distributionStatisticBufferLength(MAX_METRIC_BUFFER_LENGTH)
+            .register(meterRegistry)
 
     private val processingTimes = SlidingQuantile(
         windowSize = 1000,
@@ -202,6 +215,7 @@ class PaymentRequestQueue(
         }
 
         if (!queue.offer(task)) {
+            queueOverflow.increment()
             val reason = "Payment queue overflow"
             reject(task, reason, PaymentRejectPhase.ENQUEUE)
             return SubmitResult.Retryable(reason, retryAfterSeconds(queue.size.toDouble()))
@@ -237,10 +251,12 @@ class PaymentRequestQueue(
     private fun dispatch(task: PaymentTask) {
         // Limit for parallel at time
         val acquired = try {
-            slots.tryAcquire(
-                task.deadline - System.currentTimeMillis() - reserveMillis(),
-                TimeUnit.MILLISECONDS,
-            )
+            workerSlotWait.record(BooleanSupplier {
+                slots.tryAcquire(
+                    task.deadline - System.currentTimeMillis() - reserveMillis(),
+                    TimeUnit.MILLISECONDS,
+                )
+            })
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
 
@@ -283,7 +299,8 @@ class PaymentRequestQueue(
         try {
             val maxWaitMillis = task.deadline - System.currentTimeMillis() - reserveMillis()
 
-            if (!limiter.tickBlocking(Duration.ofMillis(maxWaitMillis))) {
+            val rateAllowed = rateLimitWait.record(BooleanSupplier { limiter.tickBlocking(Duration.ofMillis(maxWaitMillis)) })
+            if (!rateAllowed) {
                 reject(
                     task,
                     "no rate limit slot before deadline",

@@ -1,5 +1,9 @@
 package ru.quipy.apigateway
 
+import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Timer
+import jakarta.servlet.http.HttpServletRequest
+import org.eclipse.jetty.ee10.servlet.ServletContextRequest
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -10,12 +14,34 @@ import org.springframework.web.bind.annotation.*
 import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.logic.OrderPayer
 import ru.quipy.payments.logic.SubmitResult
+import java.time.Duration
 import java.util.*
+import java.util.concurrent.TimeUnit
 
 @RestController
-class APIController {
+class APIController(meterRegistry: MeterRegistry) {
 
     val logger: Logger = LoggerFactory.getLogger(APIController::class.java)
+
+    private val createOrderEntry = httpEntryTimer(meterRegistry, "/orders")
+    private val payOrderEntry = httpEntryTimer(meterRegistry, "/orders/{orderId}/payment")
+
+    private fun httpEntryTimer(registry: MeterRegistry, uri: String): Timer =
+        Timer.builder("shop.http.entry.delay")
+            .description("Elapsed time from Jetty parsing the headers to controller entry")
+            .tag("uri", uri)
+            .distributionStatisticExpiry(Duration.ofSeconds(5))
+            .register(registry)
+
+    private fun recordHttpEntry(request: HttpServletRequest, timer: Timer) {
+        val now = System.nanoTime()
+        val jettyRequest = try {
+            ServletContextRequest.getServletContextRequest(request)
+        } catch (_: IllegalStateException) {
+            return
+        } ?: return
+        timer.record(now - jettyRequest.headersNanoTime, TimeUnit.NANOSECONDS)
+    }
 
     @Autowired
     private lateinit var orderRepository: OrderRepository
@@ -33,7 +59,8 @@ class APIController {
     data class User(val id: UUID, val name: String)
 
     @PostMapping("/orders")
-    fun createOrder(@RequestParam userId: UUID, @RequestParam price: Int): Order {
+    fun createOrder(@RequestParam userId: UUID, @RequestParam price: Int, request: HttpServletRequest): Order {
+        recordHttpEntry(request, createOrderEntry)
         val order = Order(
             UUID.randomUUID(),
             userId,
@@ -62,7 +89,9 @@ class APIController {
     fun payOrder(
         @PathVariable orderId: UUID,
         @RequestParam deadline: Long,
+        request: HttpServletRequest,
     ): ResponseEntity<Any> {
+        recordHttpEntry(request, payOrderEntry)
         val paymentId = UUID.randomUUID()
         val order = orderRepository.findById(orderId)?.let {
             orderRepository.save(it.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))

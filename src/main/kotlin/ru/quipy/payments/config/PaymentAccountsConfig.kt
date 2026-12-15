@@ -40,6 +40,9 @@ class PaymentAccountsConfig {
     lateinit var allowedAccounts: List<String>
 
     @Bean
+    fun paymentHttpExecutorMetrics() = PaymentExternalSystemAdapterImpl.httpExecutorMetrics()
+
+    @Bean
     fun accountAdapters(
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
