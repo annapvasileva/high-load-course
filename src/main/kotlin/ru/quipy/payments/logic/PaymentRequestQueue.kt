@@ -40,7 +40,7 @@ sealed interface SubmitResult {
 class PaymentRequestQueue(
     name: String,
     rateLimitPerSec: Int,
-    parallelRequests: Int,
+    private val parallelRequests: Int,
     queueCapacity: Int,
     private val meterRegistry: MeterRegistry,
     private val averageProcessingTime: Duration,
@@ -64,6 +64,8 @@ class PaymentRequestQueue(
         private const val REQUEST_TIMEOUT_MIN_AVERAGE_FACTOR = 1.2
         private const val PROBE_EVERY_N_REQUESTS = 10
         private const val PROBE_TIMEOUT_FACTOR = 2.0
+
+        private const val SLOT_PRESSURE_THRESHOLD = 0.7
     }
 
     init {
@@ -292,10 +294,16 @@ class PaymentRequestQueue(
                 return
             }
 
-            var timeoutMillis = requestTimeoutMillis()
-            if (++requestsSinceProbe == PROBE_EVERY_N_REQUESTS) {
-                requestsSinceProbe = 0
-                timeoutMillis = (timeoutMillis * PROBE_TIMEOUT_FACTOR).toLong()
+            val slotUsage = 1.0 - slots.availablePermits().toDouble() / parallelRequests
+            var timeoutMillis: Long
+            if (slotUsage < SLOT_PRESSURE_THRESHOLD) {
+                timeoutMillis = task.deadline - System.currentTimeMillis()
+            } else {
+                timeoutMillis = requestTimeoutMillis()
+                if (++requestsSinceProbe == PROBE_EVERY_N_REQUESTS) {
+                    requestsSinceProbe = 0
+                    timeoutMillis = (timeoutMillis * PROBE_TIMEOUT_FACTOR).toLong()
+                }
             }
             startedAtNanos = System.nanoTime()
             onExecute(task, Duration.ofMillis(timeoutMillis), ::finish)
