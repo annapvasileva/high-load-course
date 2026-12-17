@@ -116,28 +116,24 @@ class PaymentRequestQueue(
             .distributionStatisticBufferLength(MAX_METRIC_BUFFER_LENGTH)
             .register(meterRegistry)
 
-    private val processingTimes = SlidingQuantile(
+    private val successfulCallTimes = SlidingQuantile(
         windowSize = 1000,
         bucketWidth = max(1L, avgMillis / 10),
         numBuckets = 100,
     )
 
     private fun reserveMillis(): Long {
-        // Prevent wrong quantile on small dataset
-        if (processingTimes.count() < QUANTILE_COLD_START_SIZE) {
+        if (successfulCallTimes.count() < QUANTILE_COLD_START_SIZE) {
             return coldStartTimeMillis
         }
 
-        // Considering coldStartTimeMillis is basically less than quantile
-        // But to prevent quantile from degradation into a "deny all" scenario we use maxOf
-        return maxOf(processingTimes.quantile(DEADLINE_REJECT_QUANTILE), coldStartTimeMillis)
+        return maxOf(successfulCallTimes.quantile(DEADLINE_REJECT_QUANTILE), coldStartTimeMillis)
     }
 
-    private val successfulCallTimes = SlidingQuantile(
-        windowSize = 1000,
-        bucketWidth = max(1L, avgMillis / 10),
-        numBuckets = 100,
-    )
+    private val dispatchReserveMetric = Gauge.builder("payment_dispatch_reserve_seconds") { reserveMillis() / 1000.0 }
+        .tags("account", name)
+        .register(meterRegistry)
+
     private val minRequestTimeoutMillis = (avgMillis * REQUEST_TIMEOUT_MIN_AVERAGE_FACTOR).toLong()
 
     private fun requestTimeoutMillis(): Long {
@@ -198,7 +194,6 @@ class PaymentRequestQueue(
         if (remaining <= 0) {
             val reason = "not enough time left at enqueue (now: $now, reserve: $reserve)"
             reject(task, reason, PaymentRejectPhase.ENQUEUE)
-            logger.error(reason)
             return SubmitResult.BadRequest(reason, minRequiredDeadlineMs = reserve)
         }
 
@@ -278,19 +273,11 @@ class PaymentRequestQueue(
         }
 
         val finished = AtomicBoolean(false)
-        var startedAtNanos: Long? = null
         var handedOff = false
 
         fun finish() {
             if (!finished.compareAndSet(false, true)) {
                 return
-            }
-
-            startedAtNanos?.let { started ->
-                val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(
-                    System.nanoTime() - started,
-                )
-                processingTimes.add(elapsedMillis)
             }
 
             slots.release()
@@ -314,7 +301,6 @@ class PaymentRequestQueue(
                 requestsSinceProbe = 0
                 timeoutMillis = (timeoutMillis * PROBE_TIMEOUT_FACTOR).toLong()
             }
-            startedAtNanos = System.nanoTime()
             onExecute(task, Duration.ofMillis(timeoutMillis), ::finish)
 
             handedOff = true

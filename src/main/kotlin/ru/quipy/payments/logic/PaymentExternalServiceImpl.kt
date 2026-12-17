@@ -25,6 +25,8 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
@@ -35,6 +37,7 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     private val meterRegistry: MeterRegistry,
+    private val resultExecutor: ExecutorService,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -72,6 +75,7 @@ class PaymentExternalSystemAdapterImpl(
     private val requestAverageProcessingTime = properties.averageProcessingTime
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
+    private val pendingDispatchRejections = Semaphore(parallelRequests)
 
     // TODO: Use dynamic queue size
     private val capacityMultiplier = 1000
@@ -101,6 +105,14 @@ class PaymentExternalSystemAdapterImpl(
         )
 
     private val latencyTimers = listOf("success", "fail", "timeout").associateWith(::latencyTimer)
+    private val resultPersistenceTimer = Timer.builder("payment.result.persist")
+        .description("Elapsed time to update the payment aggregate with the result")
+        .tag("account", accountName)
+        .register(meterRegistry)
+    private val resultQueueWait = Timer.builder("payment.result.queue.wait")
+        .description("Elapsed time from scheduling a payment result until its worker starts")
+        .tag("account", accountName)
+        .register(meterRegistry)
 
     private fun latencyTimer(outcome: String) =
         Timer.builder("payment_sys_request_latency")
@@ -109,6 +121,9 @@ class PaymentExternalSystemAdapterImpl(
             .register(meterRegistry)
 
     private val inFlightRequests = AtomicInteger()
+    private val inFlightMetric = Gauge.builder("payment_sys_in_flight", inFlightRequests) { it.get().toDouble() }
+        .tag("account", accountName)
+        .register(meterRegistry)
 
     private val inFlightMax = TimeWindowMax(
         Clock.SYSTEM,
@@ -126,7 +141,7 @@ class PaymentExternalSystemAdapterImpl(
     override fun performPaymentAsync(
         paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
     ): SubmitResult {
-        logger.warn("[$accountName] Submitting payment request for payment $paymentId")
+        logger.debug("[{}] Submitting payment request for payment {}", accountName, paymentId)
         incomingCounter.increment()
 
         val transactionId = UUID.randomUUID()
@@ -137,7 +152,7 @@ class PaymentExternalSystemAdapterImpl(
             it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
         }
 
-        logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
+        logger.debug("[{}] Submit: {}, txId: {}", accountName, paymentId, transactionId)
 
         return requestQueue.submit(
             PaymentTask(
@@ -163,19 +178,24 @@ class PaymentExternalSystemAdapterImpl(
                 rejectedDispatchCounter.increment()
         }
 
-        logger.warn(
-            "[$accountName] Rejected payment ${task.paymentId}, " +
-                    "txId: ${task.transactionId}, phase: $phase, " +
-                    "reason: $reason"
+        logger.debug(
+            "[{}] Rejected payment {}, txId: {}, phase: {}, reason: {}",
+            accountName, task.paymentId, task.transactionId, phase, reason,
         )
 
-        paymentESService.update(task.paymentId) {
-            it.logProcessing(
-                false,
-                now(),
-                task.transactionId,
-                reason = reason,
-            )
+        if (phase == PaymentRejectPhase.ENQUEUE) {
+            recordProcessingResult(task, success = false, reason = reason)
+            return
+        }
+
+        // Expired tasks have no HTTP slot. Bound their pending writes separately.
+        pendingDispatchRejections.acquireUninterruptibly()
+        queuePaymentResult {
+            try {
+                recordProcessingResult(task, success = false, reason = reason)
+            } finally {
+                pendingDispatchRejections.release()
+            }
         }
     }
 
@@ -185,14 +205,16 @@ class PaymentExternalSystemAdapterImpl(
         reason: String?,
     ) {
         try {
-            paymentESService.update(task.paymentId) {
-                it.logProcessing(
-                    success,
-                    now(),
-                    task.transactionId,
-                    reason = reason,
-                )
-            }
+            resultPersistenceTimer.record(Runnable {
+                paymentESService.update(task.paymentId) {
+                    it.logProcessing(
+                        success,
+                        now(),
+                        task.transactionId,
+                        reason = reason,
+                    )
+                }
+            })
         } catch (e: Exception) {
             logger.error(
                 "[$accountName] Failed to persist payment result: " +
@@ -213,11 +235,7 @@ class PaymentExternalSystemAdapterImpl(
         val request = try {
             buildPaymentRequest(task, callTimeout)
         } catch (e: Exception) {
-            try {
-                recordPaymentResult(task, failureResponse(task, e))
-            } finally {
-                onTaskFinished()
-            }
+            queuePaymentResult { completePayment(task, null, e, null, onTaskFinished) }
             return
         }
 
@@ -229,11 +247,7 @@ class PaymentExternalSystemAdapterImpl(
                 HttpResponse.BodyHandlers.ofString(),
             )
         } catch (e: Exception) {
-            try {
-                recordPaymentResult(task, failureResponse(task, e))
-            } finally {
-                onTaskFinished()
-            }
+            queuePaymentResult { completePayment(task, null, e, null, onTaskFinished) }
             return
         }
         outgoingCounter.increment()
@@ -243,38 +257,62 @@ class PaymentExternalSystemAdapterImpl(
 
         future.copy().orTimeout(callTimeout.toMillis(), TimeUnit.MILLISECONDS).whenComplete { response, error ->
             val elapsedNanos = System.nanoTime() - startedAtNanos
+            inFlightRequests.decrementAndGet()
+
             if (error is TimeoutException) {
                 future.cancel(true)
             }
-            inFlightRequests.decrementAndGet()
+            // The dispatcher keeps the account permit until the result is handled.
+            queuePaymentResult {
+                completePayment(task, response, error, elapsedNanos, onTaskFinished)
+            }
+        }
+    }
 
-            try {
-                val result = if (error != null) {
-                    failureResponse(task, error)
-                } else {
-                    parsePaymentResponse(task, response!!)
-                }
+    private fun queuePaymentResult(action: () -> Unit) {
+        val enqueuedAt = System.nanoTime()
+        val completion = Runnable {
+            resultQueueWait.record(System.nanoTime() - enqueuedAt, TimeUnit.NANOSECONDS)
+            action()
+        }
+        try {
+            resultExecutor.execute(completion)
+        } catch (_: RejectedExecutionException) {
+            // A fixed pool rejects only on shutdown. Still try to persist this result.
+            completion.run()
+        }
+    }
 
+    private fun completePayment(
+        task: PaymentTask,
+        response: HttpResponse<String>?,
+        error: Throwable?,
+        elapsedNanos: Long?,
+        onTaskFinished: () -> Unit,
+    ) {
+        try {
+            val result = if (error != null) {
+                failureResponse(task, error)
+            } else {
+                parsePaymentResponse(task, response!!)
+            }
+
+            if (elapsedNanos != null) {
                 recordLatency(elapsedNanos, error, result.result)
                 if (result.result) {
                     requestQueue.recordSuccessfulCall(TimeUnit.NANOSECONDS.toMillis(elapsedNanos))
                 }
-                recordPaymentResult(task, result)
-            } catch (e: Exception) {
-                logger.error(
-                    "[$accountName] Unexpected response-processing failure: " +
-                            "txId=${task.transactionId}, payment=${task.paymentId}",
-                    e,
-                )
-
-                recordProcessingResult(
-                    task = task,
-                    success = false,
-                    reason = e.message ?: "Failed to process external response.",
-                )
-            } finally {
-                onTaskFinished()
             }
+            recordPaymentResult(task, result)
+        } catch (e: Exception) {
+            logger.error(
+                "[$accountName] Unexpected response-processing failure: " +
+                        "txId=${task.transactionId}, payment=${task.paymentId}",
+                e,
+            )
+            recordProcessingResult(task, success = false, reason = e.message ?: "Failed to process external response.")
+        } finally {
+            onTaskFinished()
         }
     }
 
@@ -379,12 +417,9 @@ class PaymentExternalSystemAdapterImpl(
         task: PaymentTask,
         result: ExternalSysResponse,
     ) {
-        logger.info(
-            "[$accountName] Payment processed: " +
-                    "txId=${task.transactionId}, " +
-                    "payment=${task.paymentId}, " +
-                    "success=${result.result}, " +
-                    "message=${result.message}",
+        logger.debug(
+            "[{}] Payment processed: txId={}, payment={}, success={}, message={}",
+            accountName, task.transactionId, task.paymentId, result.result, result.message,
         )
 
         if (!result.result &&
@@ -414,9 +449,7 @@ class PaymentExternalSystemAdapterImpl(
             attempt = task.attempt + 1,
         )
 
-        logger.info(
-            "[$accountName] Retrying payment ${task.paymentId}, attempt=${retryTask.attempt}"
-        )
+        logger.debug("[{}] Retrying payment {}, attempt={}", accountName, task.paymentId, retryTask.attempt)
 
         paymentESService.update(task.paymentId) {
             it.logSubmission(

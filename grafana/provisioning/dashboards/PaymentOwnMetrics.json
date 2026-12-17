@@ -1031,8 +1031,8 @@
         "kind": "Panel",
         "spec": {
           "id": 7,
-          "title": "Payment callback arrival and result persistence (average)",
-          "description": "Callback timing starts at sendAsync and includes the external HTTP call. Persistence timing covers the aggregate update for the result, including waiting for the database connection.",
+          "title": "Payment latency, dispatch reserve and result persistence",
+          "description": "Callback timing starts at sendAsync and includes the external HTTP call. Dispatch reserve is based on successful HTTP calls. Result queue wait and persistence are measured separately.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1101,6 +1101,50 @@
                       }
                     },
                     "refId": "C",
+                    "hidden": false
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (account) (rate(payment_result_queue_wait_seconds_sum{account=~\"$account\",job=\"online-store-job\"}[1m])) / sum by (account) (rate(payment_result_queue_wait_seconds_count{account=~\"$account\",job=\"online-store-job\"}[1m]))",
+                        "legendFormat": "Result queue wait",
+                        "range": true
+                      },
+                      "labels": {
+                        "grafana.app/export-label": "prometheus-1",
+                        "grafana.app/export-datasource-name": "Prometheus"
+                      }
+                    },
+                    "refId": "D",
+                    "hidden": false
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "payment_dispatch_reserve_seconds{account=~\"$account\",job=\"online-store-job\"}",
+                        "legendFormat": "Dispatch reserve",
+                        "range": true
+                      },
+                      "labels": {
+                        "grafana.app/export-label": "prometheus-1",
+                        "grafana.app/export-datasource-name": "Prometheus"
+                      }
+                    },
+                    "refId": "E",
                     "hidden": false
                   }
                 }
@@ -1400,7 +1444,7 @@
         "spec": {
           "id": 10,
           "title": "Controller entries and HTTP completions",
-          "description": "Compare entries and completed responses for the same route. A sustained excess of entries indicates accumulation after controller entry. Completion counts include error responses, including possible rejections before controller entry. Admission 429 counts payment requests rejected at the shop concurrency limit.",
+          "description": "Compare entries and completed responses for the same route. A sustained excess of entries indicates accumulation after controller entry. Completion counts include error responses, including possible rejections before controller entry.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1447,28 +1491,6 @@
                       }
                     },
                     "refId": "B",
-                    "hidden": false
-                  }
-                },
-                {
-                  "kind": "PanelQuery",
-                  "spec": {
-                    "query": {
-                      "kind": "DataQuery",
-                      "group": "prometheus",
-                      "version": "v0",
-                      "spec": {
-                        "editorMode": "code",
-                        "expr": "rate(shop_payment_ingress_rejected_total{job=\"online-store-job\"}[30s])",
-                        "legendFormat": "Admission 429",
-                        "range": true
-                      },
-                      "labels": {
-                        "grafana.app/export-label": "prometheus-1",
-                        "grafana.app/export-datasource-name": "Prometheus"
-                      }
-                    },
-                    "refId": "C",
                     "hidden": false
                   }
                 }
@@ -1636,7 +1658,7 @@
         "spec": {
           "id": 12,
           "title": "Executor queues",
-          "description": "Runnable tasks waiting in the shared payment HTTP client and in the background executor for order subscription work. HTTP request concurrency is shown separately in the account row.",
+          "description": "Runnable tasks waiting in the payment HTTP client, payment result processing, and the background executor for order subscription work. HTTP request concurrency is shown separately in the account row.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1651,7 +1673,7 @@
                       "version": "v0",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "executor_queued_tasks{job=\"online-store-job\",name=~\"payment-http|main-app-executor\"}",
+                        "expr": "executor_queued_tasks{job=\"online-store-job\",name=~\"payment-http|payment-result|main-app-executor\"}",
                         "legendFormat": "{{name}}",
                         "range": true
                       },
